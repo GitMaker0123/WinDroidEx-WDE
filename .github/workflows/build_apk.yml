@@ -1,0 +1,71 @@
+name: WDE Build APK
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify and extract Foundation
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib, zipfile, stat
+          p = pathlib.Path('WDE-Foundation.zip')
+          assert p.is_file() and not p.is_symlink() and p.stat().st_size < 10000000
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == 'bec45cbdfd93f97cdb3b3bf4cc07808a8f857dd8a14c16fb6d0913fcb4bf7750', 'Unexpected Foundation hash'
+          with zipfile.ZipFile(p) as z:
+              seen = set()
+              assert len(z.infolist()) <= 1000 and sum(i.file_size for i in z.infolist()) <= 20000000
+              for i in z.infolist():
+                  n = pathlib.PurePosixPath(i.filename)
+                  assert n.parts and n.parts[0] == 'WDE-Foundation' and not n.is_absolute() and '..' not in n.parts
+                  assert i.filename.rstrip('/') == n.as_posix() and '\\' not in i.filename and ':' not in i.filename
+                  assert n.as_posix().casefold() not in seen
+                  seen.add(n.as_posix().casefold())
+                  assert stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFREG, stat.S_IFDIR)
+                  target = pathlib.Path('wde-build').joinpath(*n.parts)
+                  if i.is_dir(): target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with target.open('xb') as f: f.write(z.read(i))
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test policy and synthetic recovery
+        working-directory: wde-build/WDE-Foundation
+        run: |
+          set -euo pipefail
+          mkdir -p test-classes
+          src=app/src/main/java/org/windroidex/foundation
+          javac --release 17 -d test-classes "$src/Foundation.java" "$src/RepairEX.java" "$src/SKR.java" tests/FoundationTest.java tests/RecoveryTest.java
+          java -cp test-classes FoundationTest | tee foundation-test.txt
+          java -cp test-classes RecoveryTest | tee recovery-test.txt
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Build debug APK
+        working-directory: wde-build/WDE-Foundation
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
+      - name: Verify APK signature
+        working-directory: wde-build/WDE-Foundation
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk WinDroidEx-0.1.1-alpha-debug.apk
+          sha256sum WinDroidEx-0.1.1-alpha-debug.apk > APK-SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinDroidEx-alpha-debug
+          if-no-files-found: error
+          path: |
+            wde-build/WDE-Foundation/WinDroidEx-0.1.1-alpha-debug.apk
+            wde-build/WDE-Foundation/APK-SHA256.txt
+            wde-build/WDE-Foundation/foundation-test.txt
+            wde-build/WDE-Foundation/recovery-test.txt
